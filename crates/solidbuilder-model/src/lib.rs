@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -102,10 +102,17 @@ impl Default for DocumentSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ReferenceResolution {
+    Resolved,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DefinitionReference {
     pub document_id: DocumentId,
     pub definition_id: DefinitionId,
+    resolution: ReferenceResolution,
 }
 
 impl DefinitionReference {
@@ -113,7 +120,24 @@ impl DefinitionReference {
         Self {
             document_id,
             definition_id,
+            resolution: ReferenceResolution::Resolved,
         }
+    }
+
+    pub const fn missing(document_id: DocumentId, definition_id: DefinitionId) -> Self {
+        Self {
+            document_id,
+            definition_id,
+            resolution: ReferenceResolution::Missing,
+        }
+    }
+
+    pub const fn resolution(self) -> ReferenceResolution {
+        self.resolution
+    }
+
+    fn set_resolution(&mut self, resolution: ReferenceResolution) {
+        self.resolution = resolution;
     }
 }
 
@@ -255,6 +279,9 @@ impl Document {
         if target.document_id == self.id && !self.definitions.contains_key(&target.definition_id) {
             return Err(ModelError::DefinitionNotFound(target.definition_id));
         }
+        if self.would_create_assembly_cycle(parent_id, target) {
+            return Err(ModelError::AssemblyCycle);
+        }
 
         let parent = self
             .definitions
@@ -268,6 +295,48 @@ impl Document {
             },
         );
         Ok(())
+    }
+
+    fn would_create_assembly_cycle(
+        &self,
+        parent_id: DefinitionId,
+        target: DefinitionReference,
+    ) -> bool {
+        if target.document_id != self.id {
+            return false;
+        }
+        let Some(target_definition) = self.definitions.get(&target.definition_id) else {
+            return false;
+        };
+        if target_definition.kind != ComponentKind::Assembly {
+            return false;
+        }
+
+        let mut pending = vec![target.definition_id];
+        let mut visited = BTreeSet::new();
+        while let Some(current_id) = pending.pop() {
+            if current_id == parent_id {
+                return true;
+            }
+            if !visited.insert(current_id) {
+                continue;
+            }
+            let Some(current) = self.definitions.get(&current_id) else {
+                continue;
+            };
+            for occurrence in current.occurrences.values() {
+                if occurrence.target.document_id == self.id {
+                    if let Some(target_definition) =
+                        self.definitions.get(&occurrence.target.definition_id)
+                    {
+                        if target_definition.kind == ComponentKind::Assembly {
+                            pending.push(target_definition.id);
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -293,7 +362,7 @@ impl Workspace {
         self.documents.get(&id)
     }
 
-    pub fn add_document(&mut self, document: Document) -> Result<(), ModelError> {
+    pub fn add_document(&mut self, mut document: Document) -> Result<(), ModelError> {
         if self.documents.contains_key(&document.id) {
             return Err(ModelError::DuplicateDocument(document.id));
         }
@@ -315,8 +384,137 @@ impl Workspace {
                 }
             }
         }
+
+        for definition in document.definitions.values() {
+            for occurrence in definition.occurrences.values() {
+                if occurrence.target.document_id != document.id
+                    && self
+                        .definition_for_reference(&document, occurrence.target)
+                        .is_none()
+                    && occurrence.target.resolution() != ReferenceResolution::Missing
+                {
+                    return Err(ModelError::UnresolvedReference(occurrence.target));
+                }
+            }
+        }
+        if self.would_contain_assembly_cycle(&document) {
+            return Err(ModelError::AssemblyCycle);
+        }
+
+        let local_definition_ids: BTreeSet<_> = document.definitions.keys().copied().collect();
+        for definition in document.definitions.values_mut() {
+            for occurrence in definition.occurrences.values_mut() {
+                let target_exists = if occurrence.target.document_id == document.id {
+                    local_definition_ids.contains(&occurrence.target.definition_id)
+                } else {
+                    self.document(occurrence.target.document_id)
+                        .and_then(|target_document| {
+                            target_document.definition(occurrence.target.definition_id)
+                        })
+                        .is_some()
+                };
+                let resolution = if target_exists {
+                    ReferenceResolution::Resolved
+                } else {
+                    ReferenceResolution::Missing
+                };
+                occurrence.target.set_resolution(resolution);
+            }
+        }
+        for open_document in self.documents.values_mut() {
+            for definition in open_document.definitions.values_mut() {
+                for occurrence in definition.occurrences.values_mut() {
+                    if occurrence.target.document_id == document.id {
+                        let resolution = if document
+                            .definitions
+                            .contains_key(&occurrence.target.definition_id)
+                        {
+                            ReferenceResolution::Resolved
+                        } else {
+                            ReferenceResolution::Missing
+                        };
+                        occurrence.target.set_resolution(resolution);
+                    }
+                }
+            }
+        }
         self.documents.insert(document.id, document);
         Ok(())
+    }
+
+    fn definition_for_reference<'a>(
+        &'a self,
+        added_document: &'a Document,
+        reference: DefinitionReference,
+    ) -> Option<&'a ComponentDefinition> {
+        if reference.document_id == added_document.id {
+            added_document.definition(reference.definition_id)
+        } else {
+            self.document(reference.document_id)
+                .and_then(|document| document.definition(reference.definition_id))
+        }
+    }
+
+    fn would_contain_assembly_cycle(&self, added_document: &Document) -> bool {
+        type Node = (DocumentId, DefinitionId);
+
+        let documents: Vec<_> = self
+            .documents
+            .values()
+            .chain(std::iter::once(added_document))
+            .collect();
+        let mut edges: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
+        let mut incoming = BTreeMap::new();
+        for document in &documents {
+            for definition in document.definitions.values() {
+                if definition.kind == ComponentKind::Assembly {
+                    incoming.insert((document.id, definition.id), 0_usize);
+                }
+            }
+        }
+        for document in documents {
+            for definition in document.definitions.values() {
+                if definition.kind != ComponentKind::Assembly {
+                    continue;
+                }
+                let source = (document.id, definition.id);
+                for occurrence in definition.occurrences.values() {
+                    let Some(target) =
+                        self.definition_for_reference(added_document, occurrence.target)
+                    else {
+                        continue;
+                    };
+                    if target.kind != ComponentKind::Assembly {
+                        continue;
+                    }
+                    let target_node = (occurrence.target.document_id, target.id);
+                    edges.entry(source).or_default().push(target_node);
+                    if let Some(count) = incoming.get_mut(&target_node) {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ready: VecDeque<Node> = incoming
+            .iter()
+            .filter_map(|(node, count)| (*count == 0).then_some(*node))
+            .collect();
+        let mut visited = 0;
+        while let Some(node) = ready.pop_front() {
+            visited += 1;
+            if let Some(targets) = edges.get(&node) {
+                for target in targets {
+                    if let Some(count) = incoming.get_mut(target) {
+                        *count -= 1;
+                        if *count == 0 {
+                            ready.push_back(*target);
+                        }
+                    }
+                }
+            }
+        }
+        visited != incoming.len()
     }
 
     pub fn move_definition(
@@ -392,7 +590,9 @@ pub enum ModelError {
     DuplicateOccurrence(OccurrenceId),
     DocumentNotFound(DocumentId),
     DefinitionNotFound(DefinitionId),
+    UnresolvedReference(DefinitionReference),
     ParentIsNotAssembly(DefinitionId),
+    AssemblyCycle,
     SameSourceAndDestination,
 }
 
@@ -408,9 +608,16 @@ impl fmt::Display for ModelError {
             Self::DefinitionNotFound(id) => {
                 write!(f, "component definition {} was not found", id.get())
             }
+            Self::UnresolvedReference(reference) => write!(
+                f,
+                "component definition {} in document {} must be resolved or marked missing",
+                reference.definition_id.get(),
+                reference.document_id.get()
+            ),
             Self::ParentIsNotAssembly(id) => {
                 write!(f, "component definition {} is not an assembly", id.get())
             }
+            Self::AssemblyCycle => f.write_str("assembly occurrence would create a cycle"),
             Self::SameSourceAndDestination => {
                 f.write_str("source and destination documents must differ")
             }
@@ -477,6 +684,33 @@ mod tests {
                 DefinitionReference::new(id(1), definition_id(99)),
             ),
             Err(ModelError::DefinitionNotFound(definition_id(99)))
+        );
+    }
+
+    #[test]
+    fn document_rejects_recursive_assembly_occurrences() {
+        let mut document = Document::new(id(1));
+        document
+            .add_definition(ComponentDefinition::assembly(definition_id(10), "First"))
+            .expect("first assembly should be accepted");
+        document
+            .add_definition(ComponentDefinition::assembly(definition_id(11), "Second"))
+            .expect("second assembly should be accepted");
+        document
+            .add_occurrence(
+                definition_id(11),
+                occurrence_id(20),
+                DefinitionReference::new(id(1), definition_id(10)),
+            )
+            .expect("first direction should be accepted");
+
+        assert_eq!(
+            document.add_occurrence(
+                definition_id(10),
+                occurrence_id(21),
+                DefinitionReference::new(id(1), definition_id(11)),
+            ),
+            Err(ModelError::AssemblyCycle)
         );
     }
 
@@ -589,5 +823,107 @@ mod tests {
             Err(ModelError::DuplicateDefinition(definition_id))
         );
         assert_eq!(workspace.documents().count(), 1);
+    }
+
+    #[test]
+    fn workspace_requires_missing_state_for_unavailable_external_targets() {
+        let mut document = Document::new(id(1));
+        document
+            .add_definition(ComponentDefinition::assembly(definition_id(10), "Assembly"))
+            .expect("assembly should be accepted");
+        document
+            .add_occurrence(
+                definition_id(10),
+                occurrence_id(20),
+                DefinitionReference::new(id(2), definition_id(11)),
+            )
+            .expect("external occurrences are allowed in a document");
+        let mut workspace = Workspace::default();
+
+        assert_eq!(
+            workspace.add_document(document),
+            Err(ModelError::UnresolvedReference(DefinitionReference::new(
+                id(2),
+                definition_id(11)
+            )))
+        );
+        assert!(workspace.documents().next().is_none());
+    }
+
+    #[test]
+    fn workspace_resolves_missing_reference_when_target_document_opens() {
+        let mut workspace = Workspace::default();
+        let mut referencing_document = Document::new(id(1));
+        referencing_document
+            .add_definition(ComponentDefinition::assembly(definition_id(10), "Assembly"))
+            .expect("assembly should be accepted");
+        referencing_document
+            .add_occurrence(
+                definition_id(10),
+                occurrence_id(20),
+                DefinitionReference::missing(id(2), definition_id(11)),
+            )
+            .expect("missing external target should be represented");
+        workspace
+            .add_document(referencing_document)
+            .expect("missing target reference should be accepted");
+
+        let mut target_document = Document::new(id(2));
+        target_document
+            .add_definition(ComponentDefinition::part(definition_id(11), "Part"))
+            .expect("target definition should be accepted");
+        workspace
+            .add_document(target_document)
+            .expect("target document should be accepted");
+
+        let resolution = workspace
+            .document(id(1))
+            .and_then(|document| document.definition(definition_id(10)))
+            .and_then(|definition| definition.occurrences().next())
+            .map(|occurrence| occurrence.target().resolution());
+        assert_eq!(resolution, Some(ReferenceResolution::Resolved));
+    }
+
+    #[test]
+    fn workspace_rejects_assembly_cycles_across_documents() {
+        let mut workspace = Workspace::default();
+        let mut first_document = Document::new(id(1));
+        first_document
+            .add_definition(ComponentDefinition::assembly(definition_id(10), "First"))
+            .expect("first assembly should be accepted");
+        first_document
+            .add_occurrence(
+                definition_id(10),
+                occurrence_id(20),
+                DefinitionReference::missing(id(2), definition_id(11)),
+            )
+            .expect("missing external target should be represented");
+        workspace
+            .add_document(first_document)
+            .expect("first document should be accepted");
+
+        let mut second_document = Document::new(id(2));
+        second_document
+            .add_definition(ComponentDefinition::assembly(definition_id(11), "Second"))
+            .expect("second assembly should be accepted");
+        second_document
+            .add_occurrence(
+                definition_id(11),
+                occurrence_id(21),
+                DefinitionReference::missing(id(1), definition_id(10)),
+            )
+            .expect("missing external target should be represented");
+
+        assert_eq!(
+            workspace.add_document(second_document),
+            Err(ModelError::AssemblyCycle)
+        );
+        assert_eq!(workspace.documents().count(), 1);
+        let resolution = workspace
+            .document(id(1))
+            .and_then(|document| document.definition(definition_id(10)))
+            .and_then(|definition| definition.occurrences().next())
+            .map(|occurrence| occurrence.target().resolution());
+        assert_eq!(resolution, Some(ReferenceResolution::Missing));
     }
 }
