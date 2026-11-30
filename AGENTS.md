@@ -8,7 +8,9 @@ Native document: `.solidb` (one SQLite package per document).
 
 ## Status and where to start
 
-Design phase: no code and no builds exist. Read in this order: [docs/README.md](docs/README.md),
+Initial implementation: the dependency-free `solidbuilder-model` crate provides document,
+component-definition, occurrence and workspace foundations. Persistence, commands, geometry and UI
+remain unimplemented. Read in this order: [docs/README.md](docs/README.md),
 [docs/product/vision.md](docs/product/vision.md),
 [docs/product/capabilities/README.md](docs/product/capabilities/README.md),
 [docs/architecture/overview.md](docs/architecture/overview.md),
