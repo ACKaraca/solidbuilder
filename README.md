@@ -1,6 +1,6 @@
 # SolidBuilder
 
-> **Status: design phase.** No builds are available yet. This repository contains the product definition, architecture and roadmap that implementation follows.
+> **Status: early implementation.** The foundational model crate builds; application workflows are not implemented yet. This repository contains the product definition, architecture and roadmap that implementation follows.
 
 SolidBuilder is a native, open-source parametric modeling application for mechanical design: parts
 built from sketches and features with a robust feature history, surfaces and freeform shapes, sheet

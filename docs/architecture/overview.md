@@ -23,6 +23,9 @@ The three optional crates exist because they have a second consumer (Arc Hub wor
 independent dependencies; everything else stays in the four template crates until a second boundary
 appears.
 
+The initial `solidbuilder-model` foundations are dependency-free and do not yet integrate with the
+unfinished `arc-core` services.
+
 ```mermaid
 flowchart TB
   subgraph sb[solidbuilder]
