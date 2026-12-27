@@ -75,7 +75,7 @@ tolerance analysis and inspection; and application connectors for native mechani
 | Building authoring (walls, floors, storeys) and factory floor layout | Building and plant layout belong to ArchBuilder and DraftBuilder; SolidBuilder exports products as IFC elements for them. |
 | Architectural and 2D-only drafting outside model drawings | DraftBuilder is the suite's general drafting product; SolidBuilder drawings use the same drafting engine. |
 | Polygon modeling for film and games, sculpting, rigging and character animation | These belong to MeshBuilder; SolidBuilder keeps mesh tools needed for engineering (repair, conversion, comparison). |
-| Hosted cloud solving, rendering or assistant services | The open-source product runs solvers and renderers locally or on a self-hosted Arc Hub; assistant providers are configured by the user. |
+| Hosted cloud solving, rendering or assistant services | The open-source product runs solvers and renderers locally or on a self-hosted Arc Hub; assistant providers are configured by the user. An optional member service for assistance is operated outside the repositories, and nothing depends on it ([assistance layers](https://github.com/ACKaraca/arc-suite/blob/main/docs/architecture/assistance.md#assistance-layers)). |
 | Supplier ordering and vendor catalog services | The standard parts library imports supplier data from STEP and property sheets; it does not integrate commercial ordering services. |
 | Production scheduling, shop-floor analytics and machine control | SolidBuilder sends NC programs and reads machine status through open protocols; production tracking belongs to Arc Hub, and no connection starts or stops a machine. |
 
